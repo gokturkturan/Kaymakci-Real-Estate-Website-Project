@@ -245,15 +245,91 @@ class PropertyController extends Controller
         );
     }
 
+    /**
+     * Resolve an address to coordinates via Nominatim. Free-text search fails
+     * when the address carries extra locality parts Nominatim doesn't know
+     * (e.g. "63065 Offenbach am Main-Frankfurt-Ost"), so progressively
+     * simpler variants are tried until one matches.
+     */
     private function geocodeAddress(string $address): ?array
+    {
+        foreach ($this->geocodeQueries($address) as $index => $params) {
+            if ($index > 0) {
+                usleep(1100000); // Nominatim usage policy: max 1 request per second.
+            }
+
+            $coordinates = $this->queryNominatim($params);
+            if ($coordinates) {
+                return $coordinates;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Build the list of Nominatim queries to try, most specific first.
+     */
+    private function geocodeQueries(string $address): array
+    {
+        $address = trim(preg_replace('/\s+/u', ' ', $address));
+        $parts = array_values(array_filter(array_map('trim', explode(',', $address)), 'strlen'));
+
+        $queries = [['q' => $address]];
+        $addQuery = function (array $params) use (&$queries) {
+            if (!in_array($params, $queries, true)) {
+                $queries[] = $params;
+            }
+        };
+
+        $street = null;
+        $postcode = null;
+        $city = null;
+
+        foreach ($parts as $part) {
+            if (preg_match('/^(?:D-?\s*)?(\d{5})\s*(.*)$/u', $part, $match)) {
+                $postcode = $match[1];
+                $city = trim($match[2]) ?: null;
+            } elseif ($street === null && preg_match('/\d/u', $part)) {
+                $street = $part;
+            }
+        }
+
+        if ($street === null && $parts) {
+            $street = $parts[0];
+        }
+
+        if ($city !== null) {
+            // "Offenbach am Main-Frankfurt-Ost" -> "Offenbach am Main",
+            // "Frankfurt am Main (Sachsenhausen)" -> "Frankfurt am Main".
+            $baseCity = trim(preg_replace('/\s*\(.*?\)\s*/u', ' ', $city));
+            $baseCity = trim(preg_split('/\s*[-\/]\s*(?=\p{Lu})/u', $baseCity)[0] ?? $baseCity);
+
+            if ($street !== null && $baseCity !== '' && $baseCity !== $city) {
+                $addQuery(['q' => trim("{$street}, {$postcode} {$baseCity}")]);
+            }
+        }
+
+        if ($street !== null && $postcode !== null) {
+            $addQuery([
+                'street' => $street,
+                'postalcode' => $postcode,
+                'countrycodes' => 'de',
+            ]);
+            $addQuery(['q' => "{$street}, {$postcode}"]);
+        }
+
+        return $queries;
+    }
+
+    private function queryNominatim(array $params): ?array
     {
         try {
             $response = Http::withoutVerifying()
                 ->acceptJson()
                 ->withUserAgent(config('app.name') . ' property geocoder')
                 ->timeout(8)
-                ->get('https://nominatim.openstreetmap.org/search', [
-                    'q' => $address,
+                ->get('https://nominatim.openstreetmap.org/search', $params + [
                     'format' => 'jsonv2',
                     'limit' => 1,
                 ]);
